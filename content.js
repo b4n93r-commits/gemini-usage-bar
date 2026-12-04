@@ -12,7 +12,6 @@
   let isPillVisible = true;
   let isGeneratingResponse = false;
   let iframeElement = null;
-  let pollInterval = null;
   let cachedSidebarElement = null;
 
   // Load visibility settings on startup
@@ -27,7 +26,8 @@
 
     iframeElement = document.createElement('iframe');
     iframeElement.id = 'gemini-usage-iframe';
-    iframeElement.src = 'https://gemini.google.com/usage';
+    iframeElement.setAttribute('aria-hidden', 'true');
+    iframeElement.tabIndex = -1;
     iframeElement.style.position = 'absolute';
     iframeElement.style.width = '0';
     iframeElement.style.height = '0';
@@ -37,206 +37,67 @@
     document.body.appendChild(iframeElement);
   }
 
-  // DOM Parsing Helper
-  function extractDataFromDocument(doc) {
-    if (!doc) return null;
+  const extractDataFromDocument = GeminiUsageParser.extract;
+  let refreshInFlight = false;
+  let lastUpdated = null;
+  const isUsagePage = () => /\/usage\/?$/.test(location.pathname);
 
-    let currentPercent = null;
-    let currentReset = "";
-    let weeklyPercent = null;
-    let weeklyReset = "";
-
-    // 1. Selector-based search
-    const currentEl = doc.querySelector('[data-test-id="gxu-currently"]') || doc.querySelector('.gxu-currently');
-    const weeklyEl = doc.querySelector('[data-test-id="gxu-weekly"]') || doc.querySelector('.gxu-weekly');
-
-    if (currentEl) {
-      const texts = Array.from(currentEl.querySelectorAll('p, div, span')).map(el => el.textContent.trim());
-      for (const text of texts) {
-        const match = text.match(/(\d+)%\s*used/i) || text.match(/(\d+)%/);
-        if (match && currentPercent === null) currentPercent = parseInt(match[1], 10);
-        if (text.toLowerCase().startsWith('resets') || text.toLowerCase().includes('reset')) currentReset = text;
-      }
-    }
-
-    if (weeklyEl) {
-      const texts = Array.from(weeklyEl.querySelectorAll('p, div, span')).map(el => el.textContent.trim());
-      for (const text of texts) {
-        const match = text.match(/(\d+)%\s*used/i) || text.match(/(\d+)%/);
-        if (match && weeklyPercent === null) weeklyPercent = parseInt(match[1], 10);
-        if (text.toLowerCase().startsWith('resets') || text.toLowerCase().includes('reset')) weeklyReset = text;
-      }
-    }
-
-    // 2. Text-search fallback if selectors fail or are incomplete
-    if (currentPercent === null || weeklyPercent === null) {
-      const elements = Array.from(doc.querySelectorAll('p, div, span, h1, h2, h3, h4, section'));
-      const items = [];
-      for (const el of elements) {
-        if (el.children.length === 0 || Array.from(el.childNodes).some(n => n.nodeType === Node.TEXT_NODE && n.textContent.trim().length > 0)) {
-          const text = el.textContent.trim();
-          if (text) items.push({ el, text });
-        }
-      }
-
-      for (const item of items) {
-        const percentMatch = item.text.match(/(\d+)%\s*used/i) || item.text.match(/(\d+)%/);
-        if (percentMatch) {
-          const val = parseInt(percentMatch[1], 10);
-          let isWeekly = false;
-          let parent = item.el;
-          let depth = 0;
-          while (parent && parent !== doc.body && depth < 5) {
-            const parentText = parent.textContent.toLowerCase();
-            if (parentText.includes('weekly') || parentText.includes('week') || parentText.includes('7-day') || parentText.includes('7 days')) {
-              isWeekly = true;
-              break;
-            }
-            parent = parent.parentElement;
-            depth++;
-          }
-
-          if (isWeekly) {
-            if (weeklyPercent === null) weeklyPercent = val;
-          } else {
-            if (currentPercent === null) currentPercent = val;
-          }
-        }
-
-        const isResetText = item.text.toLowerCase().includes('reset') || item.text.toLowerCase().startsWith('resets');
-        if (isResetText) {
-          let isWeekly = false;
-          let parent = item.el;
-          let depth = 0;
-          while (parent && parent !== doc.body && depth < 5) {
-            const parentText = parent.textContent.toLowerCase();
-            if (parentText.includes('weekly') || parentText.includes('week') || parentText.includes('7-day') || parentText.includes('7 days')) {
-              isWeekly = true;
-              break;
-            }
-            parent = parent.parentElement;
-            depth++;
-          }
-
-          if (isWeekly) {
-            if (!weeklyReset) weeklyReset = item.text;
-          } else {
-            if (!currentReset) currentReset = item.text;
-          }
-        }
-      }
-    }
-
-    if (currentPercent === null && weeklyPercent === null) {
-      return null;
-    }
-
-    return {
-      currentPercent: currentPercent !== null ? currentPercent : 0,
-      currentReset: currentReset || "Unknown reset time",
-      weeklyPercent: weeklyPercent !== null ? weeklyPercent : 0,
-      weeklyReset: weeklyReset || "Unknown reset time"
-    };
+  function usageURL() {
+    const prefix = location.pathname.match(/^\/u\/\d+/)?.[0] || '';
+    const url = new URL(prefix + '/usage', location.origin);
+    const account = new URL(location.href).searchParams.get('authuser');
+    if (account !== null) url.searchParams.set('authuser', account);
+    return url.href;
   }
 
-  // Refresh and scrape usage details
-  async function refreshUsageData() {
-    console.log("[Gemini Tweaks] Refreshing usage details...");
-    setPillLoading(true);
-
-    if (pollInterval) {
-      clearInterval(pollInterval);
-      pollInterval = null;
-    }
-
-    // Strategy 1: Fetch via AJAX (super fast, works if SSR HTML contains data)
-    try {
-      const response = await fetch('https://gemini.google.com/usage?t=' + Date.now());
-      if (response.ok) {
-        const htmlText = await response.text();
-        const parser = new DOMParser();
-        const doc = parser.parseFromString(htmlText, 'text/html');
-        const data = extractDataFromDocument(doc);
-        if (data) {
-          console.log("[Gemini Tweaks] Successfully fetched and parsed usage via AJAX:", data);
-          usageData = data;
-          updateUsageUI();
-          return;
-        }
-      }
-    } catch (err) {
-      console.warn("[Gemini Tweaks] AJAX fetch failed, falling back to iframe:", err);
-    }
-
-    // Strategy 2: Same-origin Iframe (allows Angular to execute and render elements)
-    if (!iframeElement) {
-      initIframe();
-    }
-
-    // Reload iframe content
-    iframeElement.src = 'https://gemini.google.com/usage?t=' + Date.now();
-
-    let attempts = 0;
-    const maxAttempts = 30; // 15 seconds
-
-    pollInterval = setInterval(() => {
-      attempts++;
-      try {
-        const iframeDoc = iframeElement.contentDocument || iframeElement.contentWindow.document;
-        if (iframeDoc) {
-          // If we detect Google's sign-in redirect, show auth message
-          if (iframeDoc.title && (iframeDoc.title.includes('Sign in') || iframeDoc.title.includes('Anmelden'))) {
-            setAuthWarning();
-            clearInterval(pollInterval);
-            pollInterval = null;
-            return;
-          }
-
-          const data = extractDataFromDocument(iframeDoc);
-          if (data) {
-            console.log("[Gemini Tweaks] Successfully scraped usage via iframe DOM:", data);
-            usageData = data;
-            updateUsageUI();
-            clearInterval(pollInterval);
-            pollInterval = null;
-            return;
-          }
-        }
-      } catch (e) {
-        // Cross-origin exception (likely redirected to accounts.google.com for login)
-        console.warn("[Gemini Tweaks] Error reading iframe DOM (redirected to sign-in?):", e);
-        setAuthWarning();
-        clearInterval(pollInterval);
-        pollInterval = null;
-        return;
-      }
-
-      if (attempts >= maxAttempts) {
-        console.error("[Gemini Tweaks] Failed to load and scrape usage page after 15s.");
-        setPillLoading(false);
-        clearInterval(pollInterval);
-        pollInterval = null;
-      }
-    }, 500);
-  }
-
-  // Show authorization required warning
-  function setAuthWarning() {
+  function showUnavailable(message) {
     setPillLoading(false);
-    
-    const valText = document.getElementById('gt-pill-val');
-    const indicator = document.getElementById('gt-pill-indicator');
-    const curVal = document.getElementById('gt-current-val');
-    const curReset = document.getElementById('gt-current-reset');
-    
-    if (valText) valText.textContent = "Auth 🔑";
-    if (indicator) {
-      indicator.style.width = '100%';
-      indicator.style.backgroundColor = 'var(--gt-accent-high)';
+    if (usageData) updateUsageUI();
+    else {
+      document.getElementById('gt-pill-val').textContent = '暂不可用';
+      document.getElementById('gt-current-val').textContent = '未读取';
+      document.getElementById('gt-weekly-val').textContent = '未读取';
+      document.getElementById('gt-current-reset').textContent = '';
+      document.getElementById('gt-weekly-reset').textContent = '';
     }
-    if (curVal) curVal.textContent = "Sign-in required";
-    if (curReset) {
-      curReset.innerHTML = '<a href="https://gemini.google.com/usage" target="_blank" style="color: var(--gt-accent-weekly); text-decoration: underline;">Open usage page to sign in</a>';
+    document.getElementById('gt-status').textContent =
+      (usageData ? '上次数据 · ' : '') + message;
+  }
+
+  async function refreshUsageData() {
+    if (refreshInFlight) return;
+    refreshInFlight = true;
+    setPillLoading(true);
+    document.getElementById('gt-status').textContent = '正在读取官方用量…';
+    try {
+      let data = isUsagePage() ? extractDataFromDocument(document) : null;
+      if (!data && !isUsagePage()) {
+        // A rendered document is required; the initial Angular HTML has no quotas.
+        initIframe();
+        iframeElement.src = usageURL();
+      }
+      for (let attempt = 0; !data && attempt < 60; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 500));
+        let doc;
+        try {
+          doc = isUsagePage() ? document : iframeElement.contentWindow.document;
+        } catch (_) {
+          throw new Error('无法读取用量页，请打开官方用量页检查登录状态');
+        }
+        data = extractDataFromDocument(doc);
+      }
+      if (!data) throw new Error('读取超时，请打开官方用量页后重试');
+      usageData = data;
+      lastUpdated = new Date();
+      updateUsageUI();
+    } catch (error) {
+      showUnavailable(error.message);
+    } finally {
+      refreshInFlight = false;
+      setPillLoading(false);
+      // Release the full Gemini application loaded for scraping.
+      iframeElement?.remove();
+      iframeElement = null;
     }
   }
 
@@ -258,8 +119,8 @@
 
     // Inner Pill HTML
     container.innerHTML = `
-      <div class="gemini-usage-pill" id="gt-pill-btn" title="Click to view details">
-        <span class="gt-pill-label">Usage:</span>
+      <div class="gemini-usage-pill" id="gt-pill-btn" title="查看用量详情">
+        <span class="gt-pill-label">用量:</span>
         <span class="gt-pill-value" id="gt-pill-val">--%</span>
         <div class="gt-pill-track">
           <div class="gt-pill-indicator" id="gt-pill-indicator"></div>
@@ -283,10 +144,12 @@
           </div>
         </div>
         <div class="gt-dropdown-content">
+          <div class="gt-reset-time" id="gt-status" role="status"></div>
+          <a id="gt-official-link" target="_blank" rel="noopener noreferrer" style="font-size:12px;color:var(--gt-accent-weekly)">打开官方用量页</a>
           <!-- Current Usage -->
           <div class="gt-usage-section">
             <div class="gt-section-title-row">
-              <span class="gt-section-title">Current Limit</span>
+              <span class="gt-section-title">当前用量</span>
               <span class="gt-section-value" id="gt-current-val">--% used</span>
             </div>
             <div class="gt-dropdown-track">
@@ -298,7 +161,7 @@
           <!-- Weekly Usage -->
           <div class="gt-usage-section" style="margin-top: 8px;">
             <div class="gt-section-title-row">
-              <span class="gt-section-title">Weekly Limit</span>
+              <span class="gt-section-title">每周限额</span>
               <span class="gt-section-value" id="gt-weekly-val">--% used</span>
             </div>
             <div class="gt-dropdown-track">
@@ -309,6 +172,8 @@
         </div>
       </div>
     `;
+
+    container.querySelector('#gt-official-link').href = usageURL();
 
     // Event: Toggle dropdown on pill click
     const pillBtn = container.querySelector('#gt-pill-btn');
@@ -387,7 +252,7 @@
     }
 
     // Search for the vertical sidebar container on the left side of the screen
-    const allElements = document.querySelectorAll('*');
+    const allElements = document.querySelectorAll('mat-sidenav, mat-drawer, aside, [role=\"navigation\"], [role=\"complementary\"], bard-sidenav, .sidenav');
     const candidates = [];
     const minWidth = 40;
     const maxWidth = Math.min(450, window.innerWidth * 0.5);
@@ -465,9 +330,10 @@
     const wkIndicator = document.getElementById('gt-weekly-indicator');
     const wkReset = document.getElementById('gt-weekly-reset');
 
-    if (valText) valText.textContent = `${usageData.currentPercent}%`;
+    if (valText) valText.textContent = usageData.currentPercent === null ? '未读取' : `${usageData.currentPercent ?? 0}%`;
+    document.getElementById('gt-status').textContent = '更新于 ' + lastUpdated.toLocaleTimeString();
     if (indicator) {
-      indicator.style.width = `${usageData.currentPercent}%`;
+      indicator.style.width = `${usageData.currentPercent ?? 0}%`;
       // Choose accent color based on limit threshold
       if (usageData.currentPercent < 50) {
         indicator.style.backgroundColor = 'var(--gt-accent-low)';
@@ -479,9 +345,9 @@
     }
 
     // Update dropdown details
-    if (curVal) curVal.textContent = `${usageData.currentPercent}% used`;
+    if (curVal) curVal.textContent = usageData.currentPercent === null ? '未提供' : `已使用 ${usageData.currentPercent}%`;
     if (curIndicator) {
-      curIndicator.style.width = `${usageData.currentPercent}%`;
+      curIndicator.style.width = `${usageData.currentPercent ?? 0}%`;
       if (usageData.currentPercent < 50) {
         curIndicator.style.backgroundColor = 'var(--gt-accent-low)';
       } else if (usageData.currentPercent < 80) {
@@ -490,11 +356,11 @@
         curIndicator.style.backgroundColor = 'var(--gt-accent-high)';
       }
     }
-    if (curReset) curReset.textContent = usageData.currentReset;
+    if (curReset) curReset.textContent = usageData.currentReset || '未提供重置时间';
 
-    if (wkVal) wkVal.textContent = `${usageData.weeklyPercent}% used`;
-    if (wkIndicator) wkIndicator.style.width = `${usageData.weeklyPercent}%`;
-    if (wkReset) wkReset.textContent = usageData.weeklyReset;
+    if (wkVal) wkVal.textContent = usageData.weeklyPercent === null ? '未提供' : `已使用 ${usageData.weeklyPercent}%`;
+    if (wkIndicator) wkIndicator.style.width = `${usageData.weeklyPercent ?? 0}%`;
+    if (wkReset) wkReset.textContent = usageData.weeklyReset || '未提供重置时间';
   }
 
   // Toggle the visible state
@@ -535,7 +401,8 @@
   // Monitor response status
   function checkResponseState() {
     // Look for a Stop Button or Generating Indicators
-    const stopBtn = document.querySelector('button[aria-label*="Stop" i]') ||
+    const stopBtn = document.querySelector('button[aria-label*="停止"]') ||
+                    document.querySelector('button[aria-label*="Stop" i]') ||
                     document.querySelector('button[aria-label*="stop" i]') ||
                     document.querySelector('button[aria-label*="Cancel" i]') ||
                     document.querySelector('mat-icon[fonticon="stop"]') ||
@@ -560,27 +427,29 @@
 
   // Initialize all components
   function init() {
-    initIframe();
     mountUI();
 
     // Listen to window resize to reposition the pill if sidebar width changes
     window.addEventListener('resize', adjustPillPosition);
 
     // Mutation observer to maintain injection and dynamically adjust position
-    const bodyObserver = new MutationObserver(() => {
-      const container = document.getElementById('gemini-usage-pill-container');
-      if (!container || !container.isConnected) {
-        mountUI();
-      }
-      adjustPillPosition();
-      checkResponseState();
+    let observerTimer = null;
+    const bodyObserver = new MutationObserver((records) => {
+      // Ignore our own changes, including loading animations and progress bars.
+      if (records.every(record => record.target.closest?.('#gemini-usage-pill-container'))) return;
+      if (observerTimer !== null) return;
+      observerTimer = setTimeout(() => {
+        observerTimer = null;
+        if (!document.getElementById('gemini-usage-pill-container')) mountUI();
+        adjustPillPosition();
+        checkResponseState();
+      }, 250);
     });
-
     bodyObserver.observe(document.body, {
       childList: true,
       subtree: true,
       attributes: true,
-      attributeFilter: ['class', 'style', 'aria-expanded']
+      attributeFilter: ['class', 'aria-expanded', 'aria-label']
     });
 
     // Initial layout mounting checks
@@ -592,7 +461,7 @@
     setTimeout(refreshUsageData, 1000);
 
     // Periodically refresh the data (e.g. every 5 minutes in case of external usage)
-    setInterval(refreshUsageData, 5 * 60 * 1000);
+    setInterval(() => { if (!document.hidden) refreshUsageData(); }, 5 * 60 * 1000);
   }
 
   // Run initialization when DOM is ready
@@ -602,3 +471,4 @@
     init();
   }
 })();
+

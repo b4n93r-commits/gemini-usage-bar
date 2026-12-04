@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Gemini Usage Bar",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Displays real-time Gemini usage limits (current and weekly) directly in the Gemini interface.",
   "icons": {
     "16": "icon.png",
@@ -25,9 +25,16 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://gemini.google.com/*"],
-      "js": ["content.js"],
-      "css": ["styles.css"],
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "usage-parser.js",
+        "content.js"
+      ],
+      "css": [
+        "styles.css"
+      ],
       "all_frames": false,
       "run_at": "document_end"
     }

@@ -33,9 +33,9 @@
 }
 
 /* Native dark theme support by inspecting class on html/body */
-html[theme="dark"] :root,
-body.dark-theme :root,
-body.dark :root {
+html[theme="dark"],
+body.dark-theme,
+body.dark {
   --gt-bg-pill: rgba(30, 31, 32, 0.75);
   --gt-bg-dropdown: rgba(30, 31, 32, 0.95);
   --gt-border: rgba(255, 255, 255, 0.08);
@@ -303,3 +303,4 @@ body.dark :root {
   height: 16px;
   fill: currentColor;
 }
+

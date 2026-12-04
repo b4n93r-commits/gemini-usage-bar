@@ -1,46 +1,43 @@
-# Gemini Usage Bar 📊
+# Gemini Usage Bar
 
-A premium Chrome extension that embeds a real-time, theme-adaptive usage limits indicator directly into the Google Gemini chat interface. It tracks your remaining limits and automatically refreshes after every prompt completion.
+在 Gemini 网页上显示官方当前用量、每周限额与重置时间，支持 Microsoft Edge 和 Chrome。
 
-![Gemini Usage Bar Icon](icon.png)
+## 1.1.0 更新
 
-## Features
+- 兼容简体中文、繁体中文和英文用量卡片；不再把未读取的额度显示成 0%。
+- 按独立用量卡片解析，避免把当前用量误认成每周用量。
+- 识别中文重置时间和停止生成按钮。
+- 刷新请求去重，最多等待 30 秒；失败显示原因，上次数据明确标记。
+- 读取后释放隐藏页面，后台聊天标签页不再定时刷新；减少 DOM 观察器重复布局工作。
+- 支持 `/u/<编号>/usage` 与 `authuser` 参数，保持显式账号选择。
+- 点击扩展工具栏图标或按 Alt+U 显示/隐藏用量条。
 
-- 🔄 **Real-Time Updates**: Automatically refreshes your remaining limit percentage the exact moment Gemini finishes generating a response.
-- 🎨 **Premium Aesthetics**: Designed with a sleek, glassmorphic layout that synchronizes natively with Gemini's active light or dark themes.
-- 📈 **Detailed Dropdown**: Click the pill to expand detailed status bars showing both your **Current Limit** and **Weekly Limit** along with their exact reset times.
-- ⚡ **Manual Refresh**: Includes an interactive refresh button inside the dropdown header with custom spin loading animations.
-- ⌨️ **Keyboard Shortcut & Toggle**: Press `Alt + U` (or `Option + U` on Mac) to hide or show the indicator. When hidden, an unobtrusive floating eye button appears in the bottom-right corner for quick recovery.
-- ↔️ **Dynamic Sidebar Alignment**: Robustly tracks Gemini's sidebar. The pill container automatically and smoothly slides to the right when the sidebar is opened to prevent overlapping any logo or navigation text.
-- 🔑 **Auth Detection**: Automatically detects if you are logged out and displays a user-friendly sign-in warning with a direct redirect link.
+## 安装到 Edge
 
----
+1. 将扩展文件保存到一个固定目录。
+2. 打开 `edge://extensions/`，启用开发人员模式。
+3. 点击“加载解压缩的扩展”，选择含 `manifest.json` 的目录。
+4. 刷新已打开的 Gemini 标签页。
 
-## How It Works under the Hood
+Chrome 对应入口为 `chrome://extensions/`。加载后请不要移动或删除扩展目录。
 
-1. **CSP & X-Frame-Options Bypass**: Uses Chrome's `declarativeNetRequest` API to dynamically strip restrictive framing headers (`Content-Security-Policy` and `X-Frame-Options`) on requests to `gemini.google.com/usage`.
-2. **Dual-Strategy Scraper**:
-   - **Strategy 1**: First attempts a high-speed background AJAX `fetch()` request to parse page content.
-   - **Strategy 2**: If the page requires dynamic client-side rendering, it falls back to loading the page in a hidden same-origin iframe and polls the `iframe.contentDocument` directly.
-3. **Response State Observer**: Utilizes a `MutationObserver` on the document body to monitor Gemini's send/stop buttons and generation indicators. It captures the transition from "active generation" back to "idle" and immediately triggers a refresh.
+## 工作原理与权限
 
----
+扩展读取 `https://gemini.google.com/usage` 已渲染的官方用量卡片，不估算提示次数，也不调用付费 API。聊天页面会临时加载同源隐藏 iframe；读取完成或超时后立即移除。在用量页本身直接读取该页。
 
-## Installation
+沿用原项目的 `declarativeNetRequest` 权限，仅针对 Gemini 用量页的子框架请求移除 CSP 和 X-Frame-Options，以允许内嵌加载。该规则不匹配主框架或其他站点。`storage` 仅保存显示/隐藏偏好。
 
-Since this extension is in developer mode, you can load it directly into Google Chrome:
+初次加载、手动刷新、识别到生成结束后及前台页面每五分钟尝试更新。实际刷新时延取决于 Google 页面加载；用量以官方页面为准。若 Google 更改页面结构或不向账号提供用量页，扩展会显示未提供或读取失败。当前支持中英文文案，其他语言可能需要补充解析规则。
 
-1. Clone or download this repository.
-2. Open Google Chrome and navigate to `chrome://extensions/`.
-3. Enable **Developer mode** using the toggle switch in the top-right corner.
-4. Click the **Load unpacked** button in the top-left corner.
-5. Select the folder containing these files.
-6. Open [Google Gemini](https://gemini.google.com/) and enjoy!
+## 开发验证
 
-## Keyboard Shortcuts
+需要 Node.js 22.22.2+ 或 24.15.0+：
 
-- **Toggle Visibility**: `Alt + U` (or `Option + U` on macOS).
+```sh
+npm install
+npm test
+node --check content.js
+node --check background.js
+```
 
-## License
-
-This project is licensed under the MIT License - see the LICENSE file for details.
+测试覆盖当前中文页面卡片、英文改版、旧选择器、缺失额度、真实零值、繁体中文、无关百分比与越界百分比。
