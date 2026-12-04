@@ -14,7 +14,7 @@ const rules = [
       ]
     },
     condition: {
-      urlFilter: "gemini.google.com/usage",
+      regexFilter: "^https://gemini\\.google\\.com/(u/[0-9]+/)?usage([?]|$)",
       resourceTypes: ["sub_frame"]
     }
   }
@@ -46,9 +46,15 @@ chrome.commands.onCommand.addListener((command) => {
     // Find the active tab and send a message to toggle the usage pill
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
       if (tabs[0] && tabs[0].id) {
-        chrome.tabs.sendMessage(tabs[0].id, { action: "toggle_visibility" });
+        chrome.tabs.sendMessage(tabs[0].id, { action: "toggle_visibility" }).catch(() => {});
       }
     });
   }
 });
+
+// The toolbar button is also useful when Alt+U is already assigned in Edge.
+chrome.action.onClicked.addListener((tab) => {
+  if (tab.id) chrome.tabs.sendMessage(tab.id, { action: "toggle_visibility" }).catch(() => {});
+});
+
 
