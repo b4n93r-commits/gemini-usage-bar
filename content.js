@@ -120,7 +120,7 @@
     // Inner Pill HTML
     container.innerHTML = `
       <div class="gemini-usage-pill" id="gt-pill-btn" title="查看用量详情">
-        <span class="gt-pill-label">用量:</span>
+        <span class="gt-pill-label">用量：</span>
         <span class="gt-pill-value" id="gt-pill-val">--%</span>
         <div class="gt-pill-track">
           <div class="gt-pill-indicator" id="gt-pill-indicator"></div>
