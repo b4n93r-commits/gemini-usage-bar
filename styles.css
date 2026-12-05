@@ -74,6 +74,7 @@ body.dark {
   transition: var(--gt-transition);
   font-size: 13px;
   font-weight: 500;
+  line-height: 1;
   color: var(--gt-text-primary);
 }
 
@@ -89,11 +90,17 @@ body.dark {
 
 /* Pill Details */
 .gt-pill-label {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
   color: var(--gt-text-secondary);
   font-weight: 400;
 }
 
 .gt-pill-value {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
   font-weight: 600;
 }
 
@@ -114,6 +121,28 @@ body.dark {
   background-color: var(--gt-accent-low);
 }
 
+.gt-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.gt-status-link {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  line-height: 1;
+  margin-top: 0;
+  white-space: nowrap;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.gt-status-link:hover {
+  color: var(--gt-accent-weekly);
+  text-decoration: underline;
+}
+
 /* Loading state animation */
 .gt-loading .gt-pill-indicator {
   width: 50% !important;
@@ -132,7 +161,7 @@ body.dark {
   position: absolute;
   top: calc(100% + 8px);
   left: 0;
-  width: 260px;
+  width: 268px;
   background: var(--gt-bg-dropdown);
   border: 1px solid var(--gt-border);
   box-shadow: var(--gt-shadow);
@@ -162,12 +191,13 @@ body.dark {
   justify-content: space-between;
   align-items: center;
   border-bottom: 1px solid var(--gt-border);
-  padding-bottom: 8px;
+  padding-bottom: 10px;
 }
 
 .gt-dropdown-header h3 {
   margin: 0;
   font-size: 14px;
+  line-height: 1;
   font-weight: 600;
   color: var(--gt-text-primary);
 }
@@ -178,7 +208,12 @@ body.dark {
   font-size: 18px;
   cursor: pointer;
   color: var(--gt-text-secondary);
-  padding: 2px 6px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   border-radius: 4px;
   line-height: 1;
   transition: var(--gt-transition);

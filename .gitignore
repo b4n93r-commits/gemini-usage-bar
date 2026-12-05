@@ -19,3 +19,6 @@ __pycache__/
 
 # Build and package outputs
 *.zip
+
+# Test dependencies
+node_modules/

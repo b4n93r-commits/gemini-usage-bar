@@ -1,7 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
-const { extract, percent } = require('./usage-parser');
+const { extract, percent, formatCountdown } = require('./usage-parser');
 const parse = html => extract(new JSDOM(html).window.document);
 
 test('current Chinese usage page: separate weekly card and reset times', () => {
@@ -56,11 +56,62 @@ test('content script renders quotas, reset times and toolbar visibility toggle',
     const doc=dom.window.document;
     assert.equal(doc.querySelector('#gt-pill-val').textContent,'1%');
     assert.equal(doc.querySelector('#gt-weekly-val').textContent,'已使用 3%');
-    assert.equal(doc.querySelector('#gt-current-reset').textContent,'重置时间：16:22');
+    assert.match(doc.querySelector('#gt-current-reset').textContent,/^(?:\d+d \d+h|\d+h \d+m|\d+m) 后重置$/);
     assert.equal(doc.querySelector('iframe'),null);
     listener({action:'toggle_visibility'});
     assert.equal(doc.querySelector('#gt-pill-btn').classList.contains('gt-hidden'),true);
     listener({action:'toggle_visibility'});
     assert.equal(doc.querySelector('#gt-pill-btn').classList.contains('gt-hidden'),false);
   } finally {dom.window.close();}
+});
+
+test('formatCountdown converts relative and absolute reset times', () => {
+  const now = new Date(2026, 11, 5, 11, 50, 0);
+  assert.equal(formatCountdown('重置时间：16:22', now), '4h 32m 后重置');
+  assert.equal(formatCountdown('重置时间：12月10日15:50', now), '5d 4h 后重置');
+  assert.equal(formatCountdown('Resets in 4 hr 32 min', now), '4h 32m 后重置');
+  assert.equal(formatCountdown('Resets in 3 days', now), '3d 后重置');
+  assert.equal(formatCountdown('Resets Dec 10, 3:50 PM', now), '5d 4h 后重置');
+  assert.equal(formatCountdown('Resets at 2:30 PM', now), '2h 40m 后重置');
+  assert.equal(formatCountdown('未知格式文本', now), '未知格式文本');
+});
+
+test('extracts reset time when title+percent sit in an inner row separate from reset row', () => {
+  const result = parse(`<main>
+    <div>
+      <div><span>当前用量</span><span>已使用 18%</span></div>
+      <div></div>
+      <div>重置时间：12:22</div>
+    </div>
+    <div>
+      <div><span>每周限额</span><span>已使用 4%</span></div>
+      <div>重置时间：12月9日8:22</div>
+    </div>
+  </main>`);
+  assert.deepEqual(result, {
+    currentPercent: 18,
+    currentReset: '重置时间：12:22',
+    weeklyPercent: 4,
+    weeklyReset: '重置时间：12月9日8:22'
+  });
+});
+
+test('extracts reset time from custom Angular card elements', () => {
+  const result = parse(`<main>
+    <quota-card>
+      <div><span>当前用量</span><span>已使用 18%</span></div>
+      <mat-progress-bar></mat-progress-bar>
+      <p>重置时间：12:22</p>
+    </quota-card>
+    <quota-card>
+      <div><span>每周限额</span><span>已使用 4%</span></div>
+      <p>重置时间：12月9日8:22</p>
+    </quota-card>
+  </main>`);
+  assert.deepEqual(result, {
+    currentPercent: 18,
+    currentReset: '重置时间：12:22',
+    weeklyPercent: 4,
+    weeklyReset: '重置时间：12月9日8:22'
+  });
 });

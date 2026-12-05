@@ -134,7 +134,8 @@
       <div class="gemini-usage-dropdown" id="gt-dropdown">
         <div class="gt-dropdown-header">
           <h3>Gemini Usage</h3>
-          <div style="display: flex; align-items: center; gap: 8px;">
+          <div class="gt-header-actions">
+            <a class="gt-reset-time gt-status-link" id="gt-status" role="status" target="_blank" rel="noopener noreferrer" title="点击打开官方用量页"></a>
             <button class="gt-action-btn" id="gt-refresh-btn" title="Refresh Usage">
               <svg viewBox="0 0 24 24" width="14" height="14">
                 <path d="M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/>
@@ -144,8 +145,6 @@
           </div>
         </div>
         <div class="gt-dropdown-content">
-          <div class="gt-reset-time" id="gt-status" role="status"></div>
-          <a id="gt-official-link" target="_blank" rel="noopener noreferrer" style="font-size:12px;color:var(--gt-accent-weekly)">打开官方用量页</a>
           <!-- Current Usage -->
           <div class="gt-usage-section">
             <div class="gt-section-title-row">
@@ -173,7 +172,7 @@
       </div>
     `;
 
-    container.querySelector('#gt-official-link').href = usageURL();
+    container.querySelector('#gt-status').href = usageURL();
 
     // Event: Toggle dropdown on pill click
     const pillBtn = container.querySelector('#gt-pill-btn');
@@ -316,9 +315,25 @@
   }
 
   // Update UI elements with scraped data
+  function applyUsageColor(el, pct) {
+    if (!el) return;
+    if (pct === null || pct === undefined) {
+      el.style.backgroundColor = '';
+    } else if (pct < 50) {
+      el.style.backgroundColor = 'var(--gt-accent-low)';
+    } else if (pct < 80) {
+      el.style.backgroundColor = 'var(--gt-accent-medium)';
+    } else {
+      el.style.backgroundColor = 'var(--gt-accent-high)';
+    }
+  }
+
   function updateUsageUI() {
     if (!usageData) return;
     setPillLoading(false);
+
+    const statusEl = document.getElementById('gt-status');
+    if (statusEl) statusEl.href = usageURL();
 
     const valText = document.getElementById('gt-pill-val');
     const indicator = document.getElementById('gt-pill-indicator');
@@ -331,36 +346,24 @@
     const wkReset = document.getElementById('gt-weekly-reset');
 
     if (valText) valText.textContent = usageData.currentPercent === null ? '未读取' : `${usageData.currentPercent ?? 0}%`;
-    document.getElementById('gt-status').textContent = '更新于 ' + lastUpdated.toLocaleTimeString();
+    if (statusEl) statusEl.textContent = lastUpdated ? lastUpdated.toLocaleTimeString() : '--';
     if (indicator) {
       indicator.style.width = `${usageData.currentPercent ?? 0}%`;
-      // Choose accent color based on limit threshold
-      if (usageData.currentPercent < 50) {
-        indicator.style.backgroundColor = 'var(--gt-accent-low)';
-      } else if (usageData.currentPercent < 80) {
-        indicator.style.backgroundColor = 'var(--gt-accent-medium)';
-      } else {
-        indicator.style.backgroundColor = 'var(--gt-accent-high)';
-      }
+      applyUsageColor(indicator, usageData.currentPercent);
     }
 
     // Update dropdown details
     if (curVal) curVal.textContent = usageData.currentPercent === null ? '未提供' : `已使用 ${usageData.currentPercent}%`;
     if (curIndicator) {
       curIndicator.style.width = `${usageData.currentPercent ?? 0}%`;
-      if (usageData.currentPercent < 50) {
-        curIndicator.style.backgroundColor = 'var(--gt-accent-low)';
-      } else if (usageData.currentPercent < 80) {
-        curIndicator.style.backgroundColor = 'var(--gt-accent-medium)';
-      } else {
-        curIndicator.style.backgroundColor = 'var(--gt-accent-high)';
-      }
+      applyUsageColor(curIndicator, usageData.currentPercent);
     }
-    if (curReset) curReset.textContent = usageData.currentReset || '未提供重置时间';
+    const formatReset = GeminiUsageParser.formatCountdown || (s => s);
+    if (curReset) curReset.textContent = usageData.currentReset ? formatReset(usageData.currentReset) : '未提供重置时间';
 
     if (wkVal) wkVal.textContent = usageData.weeklyPercent === null ? '未提供' : `已使用 ${usageData.weeklyPercent}%`;
     if (wkIndicator) wkIndicator.style.width = `${usageData.weeklyPercent ?? 0}%`;
-    if (wkReset) wkReset.textContent = usageData.weeklyReset || '未提供重置时间';
+    if (wkReset) wkReset.textContent = usageData.weeklyReset ? formatReset(usageData.weeklyReset) : '未提供重置时间';
   }
 
   // Toggle the visible state
@@ -403,7 +406,6 @@
     // Look for a Stop Button or Generating Indicators
     const stopBtn = document.querySelector('button[aria-label*="停止"]') ||
                     document.querySelector('button[aria-label*="Stop" i]') ||
-                    document.querySelector('button[aria-label*="stop" i]') ||
                     document.querySelector('button[aria-label*="Cancel" i]') ||
                     document.querySelector('mat-icon[fonticon="stop"]') ||
                     document.querySelector('gem-icon[name="stop"]') ||
@@ -462,6 +464,18 @@
 
     // Periodically refresh the data (e.g. every 5 minutes in case of external usage)
     setInterval(() => { if (!document.hidden) refreshUsageData(); }, 5 * 60 * 1000);
+
+    // Refresh when returning to foreground if stale (>= 5 minutes), and tick countdown every minute
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        if (!lastUpdated || Date.now() - lastUpdated.getTime() >= 5 * 60 * 1000) {
+          refreshUsageData();
+        } else if (usageData) {
+          updateUsageUI();
+        }
+      }
+    });
+    setInterval(() => { if (!document.hidden && usageData) updateUsageUI(); }, 60 * 1000);
   }
 
   // Run initialization when DOM is ready
