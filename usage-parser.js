@@ -10,42 +10,55 @@
     const value = Number(match[1].replace(',', '.'));
     return Number.isFinite(value) && value >= 0 && value <= 100 ? value : null;
   }
-  function cardData(card) {
-    const text = card.textContent || '';
+  const excluded = 'script,style,template,noscript,svg,#gemini-usage-pill-container';
+  function cardData(card, otherLabel) {
+    // Collect only text from this card. Never copy the page or read script source.
+    const walker = card.ownerDocument.createTreeWalker(card, 4);
+    const parts = [];
+    let size = 0;
+    for (let node; (node = walker.nextNode());) {
+      if (!node.data.trim() || node.parentElement.closest(excluded)) continue;
+      size += node.data.length;
+      if (size > 8192) return null;
+      parts.push(node.data.trim());
+    }
+    const text = parts.join(' ');
+    if (otherLabel.test(text)) return null;
     const value = percent(text);
     if (value === null) return null;
-    // Prefer the smallest reset node; parent text can also include the percentage.
-    const resetNodes = Array.from(card.querySelectorAll('*'))
-      .filter(el => el.children.length === 0 || el.tagName === 'TIME')
-      .map(el => el.textContent.trim()).filter(text => resetLabel.test(text))
-      .sort((a, b) => a.length - b.length);
-    const reset = (resetNodes[0] || text).match(resetLabel)?.[0]
+    const reset = text.match(resetLabel)?.[0]
       .replace(/(?:已使用|used)?\s*\d+(?:[.,]\d+)?\s*[%％].*$/i, '').trim() || '';
     return { percent: value, reset };
   }
   function extract(doc) {
-    if (!doc) return null;
-    const scope = doc.body || doc;
-    const candidates = Array.from(scope.querySelectorAll('*'))
-      .filter(el => el.tagName !== 'SCRIPT' && el.tagName !== 'STYLE' && el.tagName !== 'SVG' && !el.closest('#gemini-usage-pill-container'));
-    function read(selector, label, otherLabel) {
-      const direct = doc.querySelector(selector);
-      if (direct) {
-        const data = cardData(direct);
-        if (data) return data;
+    const scope = doc?.body;
+    if (!scope) return null;
+    const read = (selector, other) => {
+      const el = scope.querySelector(selector);
+      return el && !el.closest(excluded) ? cardData(el, other) : null;
+    };
+    let current = read('[data-test-id="gxu-currently"], .gxu-currently', weeklyLabel);
+    let weekly = read('[data-test-id="gxu-weekly"], .gxu-weekly', currentLabel);
+    if (!current || !weekly) {
+      const walker = doc.createTreeWalker(scope, 4);
+      for (let node; (node = walker.nextNode());) {
+        const label = node.data;
+        if (label.length > 256) continue;
+        const isCurrent = !current && currentLabel.test(label);
+        if (!isCurrent && (weekly || !weeklyLabel.test(label))) continue;
+        if (node.parentElement.closest(excluded)) continue;
+        let candidate = null;
+        let el = node.parentElement;
+        for (let depth = 0; el && el !== scope && depth < 7; depth++, el = el.parentElement) {
+          const data = cardData(el, isCurrent ? weeklyLabel : currentLabel);
+          if (data) candidate = data;
+          if (candidate?.reset || el.matches('li,[role="listitem"],section,article,quota-card,main')) break;
+        }
+        if (isCurrent) current = candidate;
+        else weekly = candidate;
+        if (current && weekly) break;
       }
-      // A wrapper containing BOTH cards is never a card. This prevents assigning
-      // the first percentage to the weekly limit when Google's classes change.
-      const matches = candidates.filter(el => {
-        const text = el.textContent || '';
-        return label.test(text) && !otherLabel.test(text) && percent(text) !== null;
-      });
-      const withReset = matches.filter(el => resetLabel.test(el.textContent || ''));
-      const pool = (withReset.length ? withReset : matches).sort((a, b) => a.textContent.length - b.textContent.length);
-      return pool.length ? cardData(pool[0]) : null;
     }
-    const current = read('[data-test-id="gxu-currently"], .gxu-currently', currentLabel, weeklyLabel);
-    const weekly = read('[data-test-id="gxu-weekly"], .gxu-weekly', weeklyLabel, currentLabel);
     if (!current && !weekly) return null;
     return {
       currentPercent: current?.percent ?? null,
@@ -73,7 +86,7 @@
     return h;
   }
   function formatCountdown(resetText, now = new Date()) {
-    if (!resetText || typeof resetText !== 'string') return '';
+    if (typeof resetText !== 'string' || resetText.length > 100 || /[{}<>;=]/.test(resetText)) return '';
     const text = resetText.trim();
     if (!text) return '';
 
@@ -133,7 +146,8 @@
       }
     }
 
-    return text;
+    // Unknown page content must never become a user-facing label.
+    return '';
   }
   root.GeminiUsageParser = { extract, percent, formatCountdown };
   if (typeof module !== 'undefined') module.exports = root.GeminiUsageParser;

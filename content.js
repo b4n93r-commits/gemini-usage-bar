@@ -11,7 +11,6 @@
   let usageData = null;
   let isPillVisible = true;
   let isGeneratingResponse = false;
-  let iframeElement = null;
   let cachedSidebarElement = null;
 
   // Load visibility settings on startup
@@ -20,26 +19,9 @@
     updateVisibilityDOM();
   });
 
-  // Create the hidden iframe
-  function initIframe() {
-    if (document.getElementById('gemini-usage-iframe')) return;
-
-    iframeElement = document.createElement('iframe');
-    iframeElement.id = 'gemini-usage-iframe';
-    iframeElement.setAttribute('aria-hidden', 'true');
-    iframeElement.tabIndex = -1;
-    iframeElement.style.position = 'absolute';
-    iframeElement.style.width = '0';
-    iframeElement.style.height = '0';
-    iframeElement.style.border = 'none';
-    iframeElement.style.visibility = 'hidden';
-    iframeElement.style.pointerEvents = 'none';
-    document.body.appendChild(iframeElement);
-  }
-
-  const extractDataFromDocument = GeminiUsageParser.extract;
-  let refreshInFlight = false;
+  let cancelRead = null;
   let lastUpdated = null;
+  let failure = '';
   const isUsagePage = () => /\/usage\/?$/.test(location.pathname);
 
   function usageURL() {
@@ -51,6 +33,7 @@
   }
 
   function showUnavailable(message) {
+    failure = message;
     setPillLoading(false);
     if (usageData) updateUsageUI();
     else {
@@ -61,44 +44,86 @@
       document.getElementById('gt-weekly-reset').textContent = '';
     }
     document.getElementById('gt-status').textContent =
-      (usageData ? '上次数据 · ' : '') + message;
+      usageData ? '上次数据' : message;
   }
 
-  async function refreshUsageData() {
-    if (refreshInFlight) return;
-    refreshInFlight = true;
+  const editorSelector = 'rich-textarea [contenteditable="true"], [role="textbox"][contenteditable="true"], .ql-editor[contenteditable="true"], textarea:not([disabled])';
+  const stopSelector = 'button[aria-label*="停止"], button[aria-label*="Stop" i], mat-icon[fonticon="stop"], gem-icon[name="stop"], .generating-indicator';
+  let pending = true;
+  let timer, idle;
+
+  function yieldToChat() {
+    clearTimeout(timer);
+    if (idle != null) cancelIdleCallback(idle);
+    timer = idle = null;
+    cancelRead?.();
+  }
+
+  // Only startup and the end of a response queue an automatic read.
+  function scheduleOnce() {
+    if (!pending || timer != null || idle != null || document.hidden || !isPillVisible ||
+        document.readyState !== 'complete' || !document.querySelector(editorSelector)) return;
+    timer = setTimeout(() => {
+      timer = null;
+      idle = requestIdleCallback(() => {
+        idle = null;
+        if (!document.hidden && isPillVisible && document.querySelector(editorSelector)) refreshUsageData();
+      });
+    }, 2500);
+  }
+
+  function refreshUsageData() {
+    if (cancelRead || isGeneratingResponse || document.querySelector(stopSelector)) return;
+    yieldToChat();
+    pending = false;
     setPillLoading(true);
-    document.getElementById('gt-status').textContent = '正在读取官方用量…';
-    try {
-      let data = isUsagePage() ? extractDataFromDocument(document) : null;
-      if (!data && !isUsagePage()) {
-        // A rendered document is required; the initial Angular HTML has no quotas.
-        initIframe();
-        iframeElement.src = usageURL();
+    document.getElementById('gt-status').textContent = '刷新中…';
+    if (!usageData) document.getElementById('gt-pill-val').textContent = '加载中…';
+
+    let frame, observer, debounce;
+    const timeout = setTimeout(() => finish(null, '读取超时'), 30000);
+    function finish(data, message) {
+      clearTimeout(timeout);
+      clearTimeout(debounce);
+      observer?.disconnect();
+      if (frame) {
+        frame.onload = null;
+        frame.remove();
       }
-      for (let attempt = 0; !data && attempt < 60; attempt++) {
-        await new Promise(resolve => setTimeout(resolve, 500));
-        let doc;
-        try {
-          doc = isUsagePage() ? document : iframeElement.contentWindow.document;
-        } catch (_) {
-          throw new Error('无法读取用量页，请打开官方用量页检查登录状态');
-        }
-        data = extractDataFromDocument(doc);
-      }
-      if (!data) throw new Error('读取超时，请打开官方用量页后重试');
-      usageData = data;
-      lastUpdated = new Date();
-      updateUsageUI();
-    } catch (error) {
-      showUnavailable(error.message);
-    } finally {
-      refreshInFlight = false;
-      setPillLoading(false);
-      // Release the full Gemini application loaded for scraping.
-      iframeElement?.remove();
-      iframeElement = null;
+      cancelRead = null;
+      if (data) {
+        failure = '';
+        usageData = data;
+        lastUpdated = new Date();
+        updateUsageUI();
+      } else if (message || !usageData) showUnavailable(message || '待刷新');
+      else updateUsageUI();
     }
+    cancelRead = () => finish(null);
+
+    // Observe the rendered usage cards. No polling while the network is stalled.
+    function watch(doc) {
+      if (!doc?.body) return finish(null, '读取失败');
+      function read() {
+        debounce = null;
+        try {
+          const data = GeminiUsageParser.extract(doc);
+          if (data) finish(data);
+        } catch { finish(null, '读取失败'); }
+      }
+      observer = new MutationObserver(() => {
+        if (debounce == null) debounce = setTimeout(read, 750);
+      });
+      observer.observe(doc.body, {subtree:true, childList:true, characterData:true});
+      read();
+    }
+    if (isUsagePage()) return watch(document);
+    frame = document.createElement('iframe');
+    frame.hidden = true;
+    frame.id = 'gemini-usage-iframe';
+    frame.onload = () => watch(frame.contentDocument);
+    frame.src = usageURL();
+    document.body.appendChild(frame);
   }
 
   // Listen for toggle messages from background script (shortcut Alt+U)
@@ -121,7 +146,7 @@
     container.innerHTML = `
       <div class="gemini-usage-pill" id="gt-pill-btn" title="查看用量详情">
         <span class="gt-pill-label">用量：</span>
-        <span class="gt-pill-value" id="gt-pill-val">--%</span>
+        <span class="gt-pill-value" id="gt-pill-val">加载中…</span>
         <div class="gt-pill-track">
           <div class="gt-pill-indicator" id="gt-pill-indicator"></div>
         </div>
@@ -149,24 +174,24 @@
           <div class="gt-usage-section">
             <div class="gt-section-title-row">
               <span class="gt-section-title">当前用量</span>
-              <span class="gt-section-value" id="gt-current-val">--% used</span>
+              <span class="gt-section-value" id="gt-current-val">读取中…</span>
             </div>
             <div class="gt-dropdown-track">
               <div class="gt-dropdown-indicator" id="gt-current-indicator"></div>
             </div>
-            <div class="gt-reset-time" id="gt-current-reset">Loading...</div>
+            <div class="gt-reset-time" id="gt-current-reset"></div>
           </div>
           
           <!-- Weekly Usage -->
           <div class="gt-usage-section" style="margin-top: 8px;">
             <div class="gt-section-title-row">
               <span class="gt-section-title">每周限额</span>
-              <span class="gt-section-value" id="gt-weekly-val">--% used</span>
+              <span class="gt-section-value" id="gt-weekly-val">读取中…</span>
             </div>
             <div class="gt-dropdown-track">
               <div class="gt-dropdown-indicator" id="gt-weekly-indicator" style="background-color: var(--gt-accent-weekly);"></div>
             </div>
-            <div class="gt-reset-time" id="gt-weekly-reset">Loading...</div>
+            <div class="gt-reset-time" id="gt-weekly-reset"></div>
           </div>
         </div>
       </div>
@@ -218,33 +243,12 @@
   }
 
   // Set UI loading state
-  function setPillLoading(isLoading) {
+  function setPillLoading(loading) {
     const container = getOrCreateUI();
-    if (isLoading) {
-      if (!container.classList.contains('gt-loading')) {
-        container.classList.add('gt-loading');
-      }
-    } else {
-      if (container.classList.contains('gt-loading')) {
-        container.classList.remove('gt-loading');
-      }
-    }
-
-    const refreshBtn = document.getElementById('gt-refresh-btn');
-    if (refreshBtn) {
-      if (isLoading) {
-        if (!refreshBtn.classList.contains('spinning')) {
-          refreshBtn.classList.add('spinning');
-        }
-      } else {
-        if (refreshBtn.classList.contains('spinning')) {
-          refreshBtn.classList.remove('spinning');
-        }
-      }
-    }
+    container.classList.toggle('gt-loading', loading);
+    container.querySelector('#gt-refresh-btn').classList.toggle('spinning', loading);
   }
 
-  // Find the sidebar element in a completely robust way
   function findSidebarElement() {
     if (cachedSidebarElement && cachedSidebarElement.isConnected) {
       return cachedSidebarElement;
@@ -308,6 +312,9 @@
     // Since we use always-fixed positioning, we mount directly to document.body
     if (container.parentElement !== document.body) {
       document.body.appendChild(container);
+      if (usageData) updateUsageUI();
+      if (failure) showUnavailable(failure);
+      if (cancelRead) setPillLoading(true);
     }
 
     updateVisibilityDOM();
@@ -346,7 +353,7 @@
     const wkReset = document.getElementById('gt-weekly-reset');
 
     if (valText) valText.textContent = usageData.currentPercent === null ? '未读取' : `${usageData.currentPercent ?? 0}%`;
-    if (statusEl) statusEl.textContent = lastUpdated ? lastUpdated.toLocaleTimeString() : '--';
+    if (statusEl) statusEl.textContent = failure ? '上次数据' : lastUpdated.toLocaleTimeString();
     if (indicator) {
       indicator.style.width = `${usageData.currentPercent ?? 0}%`;
       applyUsageColor(indicator, usageData.currentPercent);
@@ -358,18 +365,24 @@
       curIndicator.style.width = `${usageData.currentPercent ?? 0}%`;
       applyUsageColor(curIndicator, usageData.currentPercent);
     }
-    const formatReset = GeminiUsageParser.formatCountdown || (s => s);
-    if (curReset) curReset.textContent = usageData.currentReset ? formatReset(usageData.currentReset) : '未提供重置时间';
+    function resetLabel(raw) {
+      const value = GeminiUsageParser.formatCountdown?.(raw);
+      return /^(?:即将重置|(?:\d{1,4}d(?: \d{1,2}h)?|\d{1,2}h \d{1,2}m|\d{1,2}m) 后重置)$/.test(value)
+        ? value : '重置时间暂不可用';
+    }
+    if (curReset) curReset.textContent = resetLabel(usageData.currentReset);
 
     if (wkVal) wkVal.textContent = usageData.weeklyPercent === null ? '未提供' : `已使用 ${usageData.weeklyPercent}%`;
     if (wkIndicator) wkIndicator.style.width = `${usageData.weeklyPercent ?? 0}%`;
-    if (wkReset) wkReset.textContent = usageData.weeklyReset ? formatReset(usageData.weeklyReset) : '未提供重置时间';
+    if (wkReset) wkReset.textContent = resetLabel(usageData.weeklyReset);
   }
 
   // Toggle the visible state
   function toggleVisibility(forceState) {
     isPillVisible = forceState !== undefined ? forceState : !isPillVisible;
     chrome.storage.local.set({ usageBarVisible: isPillVisible });
+    if (isPillVisible) scheduleOnce();
+    else yieldToChat();
     updateVisibilityDOM();
   }
 
@@ -381,102 +394,64 @@
     const pill = container.querySelector('#gt-pill-btn');
     const eyeBtn = container.querySelector('#gt-eye-toggle');
 
-    if (isPillVisible) {
-      if (pill && pill.classList.contains('gt-hidden')) {
-        pill.classList.remove('gt-hidden');
-      }
-      if (eyeBtn && !eyeBtn.classList.contains('gt-hidden')) {
-        eyeBtn.classList.add('gt-hidden');
-      }
-    } else {
-      if (pill && !pill.classList.contains('gt-hidden')) {
-        pill.classList.add('gt-hidden');
-      }
-      if (eyeBtn && eyeBtn.classList.contains('gt-hidden')) {
-        eyeBtn.classList.remove('gt-hidden');
-      }
-      if (container.classList.contains('dropdown-open')) {
-        container.classList.remove('dropdown-open');
-      }
-    }
+    pill.classList.toggle('gt-hidden', !isPillVisible);
+    eyeBtn.classList.toggle('gt-hidden', isPillVisible);
+    if (!isPillVisible) container.classList.remove('dropdown-open');
   }
 
-  // Monitor response status
   function checkResponseState() {
-    // Look for a Stop Button or Generating Indicators
-    const stopBtn = document.querySelector('button[aria-label*="停止"]') ||
-                    document.querySelector('button[aria-label*="Stop" i]') ||
-                    document.querySelector('button[aria-label*="Cancel" i]') ||
-                    document.querySelector('mat-icon[fonticon="stop"]') ||
-                    document.querySelector('gem-icon[name="stop"]') ||
-                    document.querySelector('.generating-indicator') ||
-                    document.querySelector('div[class*="generating" i]');
-    
-    const currentlyGenerating = !!stopBtn;
-
-    if (currentlyGenerating && !isGeneratingResponse) {
-      // Just started generating
-      isGeneratingResponse = true;
-      console.log("[Gemini Tweaks] Generation started...");
-    } else if (!currentlyGenerating && isGeneratingResponse) {
-      // Just finished generating
-      isGeneratingResponse = false;
-      console.log("[Gemini Tweaks] Generation completed! Triggering refresh.");
-      // Give the page a slight moment to process backend logs before fetching
-      setTimeout(refreshUsageData, 1000);
+    const generating = !!document.querySelector(stopSelector);
+    if (generating !== isGeneratingResponse) {
+      isGeneratingResponse = generating;
+      pending = !generating;
+      if (generating) yieldToChat();
     }
+    scheduleOnce();
   }
 
-  // Initialize all components
   function init() {
     mountUI();
-
-    // Listen to window resize to reposition the pill if sidebar width changes
     window.addEventListener('resize', adjustPillPosition);
+    const tick = () => {
+      if (!document.hidden && usageData && !cancelRead) updateUsageUI();
+    };
+    setInterval(tick, 60000);
+    const start = () => {
+      if (isUsagePage()) setTimeout(refreshUsageData, 1000);
+      else checkResponseState();
+    };
+    if (document.readyState === 'complete') start();
+    else window.addEventListener('load', start, {once:true});
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) yieldToChat();
+      else { tick(); scheduleOnce(); }
+    });
+    document.addEventListener('input', () => {
+      if (pending || cancelRead) {
+        yieldToChat();
+        scheduleOnce();
+      }
+    }, true);
 
-    // Mutation observer to maintain injection and dynamically adjust position
-    let observerTimer = null;
-    const bodyObserver = new MutationObserver((records) => {
-      // Ignore our own changes, including loading animations and progress bars.
-      if (records.every(record => record.target.closest?.('#gemini-usage-pill-container'))) return;
-      if (observerTimer !== null) return;
-      observerTimer = setTimeout(() => {
-        observerTimer = null;
+    let checkTimer = null;
+    const bodyObserver = new MutationObserver(records => {
+      if (checkTimer !== null || records.every(r => r.target.closest?.('#gemini-usage-pill-container'))) return;
+      checkTimer = setTimeout(() => {
+        checkTimer = null;
         if (!document.getElementById('gemini-usage-pill-container')) mountUI();
-        adjustPillPosition();
+        if (isUsagePage()) return;
         checkResponseState();
+        if (!isGeneratingResponse) {
+          adjustPillPosition();
+        }
       }, 250);
     });
     bodyObserver.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['class', 'aria-expanded', 'aria-label']
+      childList:true, subtree:true, attributes:true,
+      attributeFilter:['aria-expanded', 'aria-label', 'contenteditable', 'aria-disabled']
     });
-
-    // Initial layout mounting checks
-    setTimeout(mountUI, 500);
-    setTimeout(mountUI, 1500);
-    setTimeout(mountUI, 3000);
-
-    // Initial fetch of usage data
-    setTimeout(refreshUsageData, 1000);
-
-    // Periodically refresh the data (e.g. every 5 minutes in case of external usage)
-    setInterval(() => { if (!document.hidden) refreshUsageData(); }, 5 * 60 * 1000);
-
-    // Refresh when returning to foreground if stale (>= 5 minutes), and tick countdown every minute
-    document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) {
-        if (!lastUpdated || Date.now() - lastUpdated.getTime() >= 5 * 60 * 1000) {
-          refreshUsageData();
-        } else if (usageData) {
-          updateUsageUI();
-        }
-      }
-    });
-    setInterval(() => { if (!document.hidden && usageData) updateUsageUI(); }, 60 * 1000);
   }
+
 
   // Run initialization when DOM is ready
   if (document.readyState === 'loading') {
