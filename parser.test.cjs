@@ -12,23 +12,21 @@ test('boot scripts and styles cannot masquerade as rendered usage', () => {
   assert.equal(extract(doc).currentPercent, 4);
 });
 
-test('loading, exception and retry show readable text without raw errors', async () => {
+test('exception and retry show readable text without raw errors', async () => {
   const fs = require('node:fs');
   const path = require('node:path');
   const dom = new JSDOM('<main></main>', {url:'https://gemini.google.com/usage',runScripts:'outside-only'});
   const w = dom.window;
   w.chrome = { storage:{local:{get:(_,cb)=>cb({usageBarVisible:true})}}, runtime:{onMessage:{addListener(){}}} };
-  const jobs = [];
-  w.setTimeout = (fn,ms) => jobs.push({fn,ms});
   w.setInterval = () => {};
   try {
     w.GeminiUsageParser = {extract(){throw new Error('TypeError: invalid <code>');}};
     w.eval(fs.readFileSync(path.join(__dirname,'content.js'),'utf8'));
     await new Promise(resolve => w.addEventListener('load',resolve,{once:true}));
     const q = id => w.document.getElementById(id);
-    assert.equal(q('gt-pill-val').textContent,'加载中…');
+    assert.equal(q('gt-pill-val').textContent,'暂不可用');
     assert.doesNotMatch(q('gt-dropdown').textContent,/--%|Loading/);
-    await jobs.find(j=>j.ms===1000).fn();
+
     assert.equal(q('gt-status').textContent,'读取失败');
     assert.doesNotMatch(q('gt-dropdown').textContent,/TypeError|<code>/);
     q('gt-refresh-btn').click();
@@ -85,7 +83,7 @@ test('content script renders quotas, reset times and toolbar visibility toggle',
   };
   try {
     for (const file of ['usage-parser.js','content.js']) dom.window.eval(fs.readFileSync(path.join(__dirname,file),'utf8'));
-    await new Promise(resolve=>setTimeout(resolve,1200));
+    await new Promise(resolve=>dom.window.addEventListener('load',resolve,{once:true}));
     const doc=dom.window.document;
     assert.equal(doc.querySelector('#gt-pill-val').textContent,'1%');
     assert.equal(doc.querySelector('#gt-weekly-val').textContent,'已使用 3%');
@@ -160,49 +158,224 @@ test('extracts reset time from custom Angular card elements', () => {
     weeklyReset: '重置时间：12月9日8:22'
   });
 });
-test('chat waits for load, editor and idle; only completed turns refresh again', async () => {
+
+async function chat(t, visible = true) {
   const dom = new JSDOM('<main></main>', {url:'https://gemini.google.com/app',runScripts:'outside-only',pretendToBeVisual:true});
   const w = dom.window, doc = w.document;
-  const jobs = new Map(), intervals = [];
+  t.after(() => w.close());
+  const stats = {clicks:0, callbacks:0, queries:0};
+  const listen = doc.addEventListener.bind(doc);
+  doc.addEventListener = (type,...args) => {
+    if (type === 'click') stats.clicks++;
+    return listen(type,...args);
+  };
+  w.MutationObserver = class extends w.MutationObserver {
+    constructor(callback) {
+      super(records => { stats.callbacks++; callback(records); });
+    }
+  };
+  const create = doc.createElement.bind(doc);
+  doc.createElement = (tag,...args) => {
+    if (tag === 'iframe') stats.queries++;
+    return create(tag,...args);
+  };
+  const jobs = new Map();
   w.setTimeout = (fn,ms) => { jobs.set(fn,ms); return fn; };
-  w.clearTimeout = w.cancelIdleCallback = fn => jobs.delete(fn);
-  w.requestIdleCallback = fn => w.setTimeout(fn,'idle');
-  w.setInterval = (fn,ms) => intervals.push({fn,ms});
-  w.chrome = {storage:{local:{get:(_,cb)=>cb({usageBarVisible:true})}},runtime:{onMessage:{addListener(){}}}};
-  const run = async ms => {
+  w.clearTimeout = fn => jobs.delete(fn);
+  w.chrome = {storage:{local:{get:(_,cb)=>cb({usageBarVisible:visible}),set(){}}},runtime:{onMessage:{addListener(){}}}};
+  const run = async (ms=250) => {
     await Promise.resolve();
-    for (const [fn,delay] of [...jobs]) if (delay === ms) {jobs.delete(fn); fn();}
+    for (const [fn,delay] of [...jobs]) if (delay === ms && jobs.delete(fn)) fn();
   };
   const frame = () => doc.querySelector('iframe');
-  const settle = async () => {await run(250); await run(2500); await run('idle');};
-  try {
-    for (const file of ['usage-parser.js','content.js'])
-      w.eval(require('node:fs').readFileSync(require('node:path').join(__dirname,file),'utf8'));
-    await new Promise(resolve => w.addEventListener('load',resolve,{once:true}));
-    await settle();
-    assert.equal(frame(),null);
-    const editor = doc.createElement('textarea');
-    doc.body.append(editor);
-    await run(250);
-    await run(2500);
-    assert.equal(frame(),null);
-    await run('idle');
-    assert.ok(frame());
-    editor.dispatchEvent(new w.Event('input'));
-    assert.equal(frame(),null);
-    const stop = doc.createElement('button');
-    stop.setAttribute('aria-label','停止生成');
-    doc.body.append(stop);
-    await settle();
-    assert.equal(frame(),null);
-    stop.remove();
-    await settle();
-    assert.ok(frame());
-    await run(30000);
-    assert.equal(frame(),null);
-    for (const {fn,ms} of intervals) { assert.equal(ms,60000); fn(); }
+  const finish = pct => {
+    const f = frame();
+    f.contentDocument.appendChild(f.contentDocument.createElement('html'));
+    f.contentDocument.documentElement.innerHTML = '<body><li>当前用量 已使用 '+pct+'%</li></body>';
+    f.onload();
+  };
+  const hide = hidden => {
+    Object.defineProperty(doc,'hidden',{configurable:true,value:hidden});
     doc.dispatchEvent(new w.Event('visibilitychange'));
-    await settle();
+  };
+  for (const file of ['usage-parser.js','content.js'])
+    w.eval(require('node:fs').readFileSync(require('node:path').join(__dirname,file),'utf8'));
+  await new Promise(resolve => w.addEventListener('load',resolve,{once:true}));
+  const stop = doc.createElement('button');
+  stop.setAttribute('aria-label','停止生成');
+  return {doc,stop,run,frame,finish,hide,stats};
+}
+
+test('immediate read survives typing and tab switches without extra requests', async t => {
+  const {doc,frame,finish,hide,run} = await chat(t);
+  const first = frame();
+  assert.ok(first);
+  doc.body.dispatchEvent(new doc.defaultView.Event('input'));
+  hide(true);
+  hide(false);
+  assert.equal(frame(),first);
+  finish(12);
+  assert.equal(doc.querySelector('#gt-pill-val').textContent,'12%');
+  hide(true);
+  hide(false);
+  await run();
+  assert.equal(frame(),null);
+});
+
+test('a full response queues one read after an overlapping startup request', async t => {
+  const {doc,stop,run,frame,finish} = await chat(t);
+  const first = frame();
+  doc.body.append(stop);
+  await run();
+  stop.remove();
+  await run();
+  assert.equal(frame(),first);
+  assert.equal(doc.querySelectorAll('iframe').length,1);
+  finish(3);
+  assert.ok(frame());
+  finish(4);
+  await run();
+  assert.equal(frame(),null);
+  assert.equal(doc.querySelector('#gt-pill-val').textContent,'4%');
+});
+
+test('short turns and reused buttons trigger reads, hidden tabs defer them', async t => {
+  const {doc,stop,run,frame,finish,hide} = await chat(t);
+  finish(5);
+  doc.body.append(stop);
+  stop.remove();
+  await run();
+  finish(6);
+  hide(true);
+  doc.body.append(stop);
+  stop.setAttribute('aria-label','Send');
+  await run();
+  assert.equal(frame(),null);
+  hide(false);
+  assert.ok(frame());
+  await run(30000);
+  await run();
+  assert.equal(frame(),null);
+});
+
+test('hidden bar waits for reveal, generating blocks new reads', async t => {
+  const {doc,stop,run,frame} = await chat(t,false);
+  assert.equal(frame(),null);
+  doc.body.append(stop);
+  await run();
+  doc.querySelector('#gt-eye-toggle').click();
+  assert.equal(frame(),null);
+  stop.remove();
+  await run();
+  assert.ok(frame());
+});
+
+test('streaming and stop control replacement do not refresh mid-turn', async t => {
+  const {doc,stop,run,frame,finish} = await chat(t);
+  finish(5);
+  for (const pct of [6,7]) {
+    doc.body.append(stop);
+    await run();
+    const next = stop.cloneNode();
+    stop.replaceWith(next);
+    doc.querySelector('main').textContent = 'streaming';
+    await run();
     assert.equal(frame(),null);
-  } finally { w.close(); }
+    next.remove();
+    await run();
+    finish(pct);
+    await run();
+    assert.equal(frame(),null);
+    assert.equal(doc.querySelector('#gt-pill-val').textContent,pct+'%');
+  }
+});
+
+test('remounts share one outside click handler that closes the current dropdown', async t => {
+  const {doc,run,finish,stats} = await chat(t);
+  finish(8);
+  for (let i=0; i<10; i++) {
+    doc.getElementById('gemini-usage-pill-container').remove();
+    await run();
+  }
+  assert.equal(stats.clicks,1);
+  const bar = doc.getElementById('gemini-usage-pill-container');
+  bar.querySelector('#gt-pill-btn').click();
+  assert.ok(bar.classList.contains('dropdown-open'));
+  doc.body.click();
+  assert.ok(!bar.classList.contains('dropdown-open'));
+  assert.equal(stats.queries,1);
+});
+
+test('unrelated class mutations do not wake the observer', async t => {
+  const {doc,run,finish,stats} = await chat(t);
+  finish(8);
+  await run();
+  await run();
+  const before = stats.callbacks;
+  const main = doc.querySelector('main');
+  for (let i=0; i<1000; i++) {
+    main.classList.toggle('animated');
+    await Promise.resolve();
+  }
+  assert.equal(stats.callbacks-before,0);
+  assert.equal(stats.queries,1);
+});
+
+test('audio controls including stop icons never queue or block quota reads', async t => {
+  const {doc,run,finish,stats,frame} = await chat(t);
+  finish(8);
+  const audio = doc.createElement('button');
+  doc.body.append(audio);
+  for (const label of ['Stop playback','停止播放','Stop recording','停止朗读','Stop']) {
+    audio.setAttribute('aria-label',label);
+    audio.innerHTML = '<mat-icon fonticon="stop"></mat-icon><gem-icon name="stop"></gem-icon>';
+    await run();
+    audio.setAttribute('aria-label','Play');
+    audio.replaceChildren();
+    await run();
+    assert.equal(stats.queries,1);
+  }
+  audio.setAttribute('aria-label','Stop playback');
+  doc.getElementById('gt-refresh-btn').click();
+  assert.ok(frame());
+});
+
+test('localized response controls and the composer stop icon still refresh once', async t => {
+  const {doc,stop,run,finish,stats} = await chat(t);
+  finish(8);
+  doc.body.append(stop);
+  for (const label of ['Stop response','停止回答','停止回覆','Stop generating']) {
+    stop.setAttribute('aria-label',label);
+    await run();
+    stop.setAttribute('aria-label','Send');
+    await run();
+    finish(9);
+  }
+  stop.className = 'send-button';
+  stop.removeAttribute('aria-label');
+  stop.innerHTML = '<mat-icon fonticon="stop"></mat-icon>';
+  await run();
+  stop.replaceChildren();
+  await run();
+  finish(10);
+  assert.equal(stats.queries,6);
+});
+
+test('only the active indicator watches class changes and releases after completion', async t => {
+  const {doc,run,finish,stats} = await chat(t);
+  finish(8);
+  const indicator = doc.createElement('div');
+  indicator.className = 'generating-indicator';
+  doc.body.append(indicator);
+  await run();
+  assert.equal(stats.queries,1);
+  indicator.className = 'finished';
+  await run();
+  assert.equal(stats.queries,2);
+  finish(9);
+  await run();
+  const before = stats.callbacks;
+  indicator.className = 'inactive';
+  await run();
+  assert.equal(stats.callbacks,before);
 });

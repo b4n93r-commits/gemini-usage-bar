@@ -9,17 +9,11 @@
   console.log("[Gemini Tweaks] Running in main chat application mode...");
 
   let usageData = null;
-  let isPillVisible = true;
-  let isGeneratingResponse = false;
+  let isPillVisible = false;
+  let stopControl = null;
   let cachedSidebarElement = null;
 
-  // Load visibility settings on startup
-  chrome.storage.local.get({ usageBarVisible: true }, (result) => {
-    isPillVisible = result.usageBarVisible;
-    updateVisibilityDOM();
-  });
-
-  let cancelRead = null;
+  let reading = false;
   let lastUpdated = null;
   let failure = '';
   const isUsagePage = () => /\/usage\/?$/.test(location.pathname);
@@ -47,34 +41,31 @@
       usageData ? '上次数据' : message;
   }
 
-  const editorSelector = 'rich-textarea [contenteditable="true"], [role="textbox"][contenteditable="true"], .ql-editor[contenteditable="true"], textarea:not([disabled])';
-  const stopSelector = 'button[aria-label*="停止"], button[aria-label*="Stop" i], mat-icon[fonticon="stop"], gem-icon[name="stop"], .generating-indicator';
+  // Match response actions, not audio playback or microphone controls.
+  const responseLabels = new Set([
+    'stop response', 'stop generating', 'stop generating response', 'stop generation', 'stop generating content',
+    '停止生成', '停止回答', '停止回复', '停止回覆', '停止回应', '停止回應',
+    '停止生成回答', '停止生成回复', '停止生成回覆', '停止生成内容', '停止生成內容'
+  ]);
+  const stopSelector = [
+    ...Array.from(responseLabels, label => 'button[aria-label="' + label + '" i]'),
+    'button.send-button[aria-label="Stop" i]', 'button.send-button[aria-label="停止"]',
+    'button.send-button:not([aria-label]) mat-icon[fonticon="stop"]',
+    'button.send-button:not([aria-label]) gem-icon[name="stop"]',
+    '.generating-indicator'
+  ].join(',');
   let pending = true;
-  let timer, idle;
+  let turnTimer = null;
 
-  function yieldToChat() {
-    clearTimeout(timer);
-    if (idle != null) cancelIdleCallback(idle);
-    timer = idle = null;
-    cancelRead?.();
-  }
-
-  // Only startup and the end of a response queue an automatic read.
-  function scheduleOnce() {
-    if (!pending || timer != null || idle != null || document.hidden || !isPillVisible ||
-        document.readyState !== 'complete' || !document.querySelector(editorSelector)) return;
-    timer = setTimeout(() => {
-      timer = null;
-      idle = requestIdleCallback(() => {
-        idle = null;
-        if (!document.hidden && isPillVisible && document.querySelector(editorSelector)) refreshUsageData();
-      });
-    }, 2500);
+  function flushPending() {
+    if (pending && turnTimer === null && (!document.hidden || isUsagePage()) && isPillVisible) refreshUsageData();
   }
 
   function refreshUsageData() {
-    if (cancelRead || isGeneratingResponse || document.querySelector(stopSelector)) return;
-    yieldToChat();
+    if (reading || document.querySelector(stopSelector)) return;
+    clearTimeout(turnTimer);
+    turnTimer = null;
+    reading = true;
     pending = false;
     setPillLoading(true);
     document.getElementById('gt-status').textContent = '刷新中…';
@@ -90,16 +81,15 @@
         frame.onload = null;
         frame.remove();
       }
-      cancelRead = null;
+      reading = false;
       if (data) {
         failure = '';
         usageData = data;
         lastUpdated = new Date();
         updateUsageUI();
-      } else if (message || !usageData) showUnavailable(message || '待刷新');
-      else updateUsageUI();
+      } else showUnavailable(message);
+      flushPending();
     }
-    cancelRead = () => finish(null);
 
     // Observe the rendered usage cards. No polling while the network is stalled.
     function watch(doc) {
@@ -234,11 +224,6 @@
       e.stopPropagation();
     });
 
-    // Close dropdown when clicking anywhere else
-    document.addEventListener('click', () => {
-      container.classList.remove('dropdown-open');
-    });
-
     return container;
   }
 
@@ -314,7 +299,7 @@
       document.body.appendChild(container);
       if (usageData) updateUsageUI();
       if (failure) showUnavailable(failure);
-      if (cancelRead) setPillLoading(true);
+      if (reading) setPillLoading(true);
     }
 
     updateVisibilityDOM();
@@ -381,8 +366,7 @@
   function toggleVisibility(forceState) {
     isPillVisible = forceState !== undefined ? forceState : !isPillVisible;
     chrome.storage.local.set({ usageBarVisible: isPillVisible });
-    if (isPillVisible) scheduleOnce();
-    else yieldToChat();
+    flushPending();
     updateVisibilityDOM();
   }
 
@@ -399,56 +383,78 @@
     if (!isPillVisible) container.classList.remove('dropdown-open');
   }
 
-  function checkResponseState() {
-    const generating = !!document.querySelector(stopSelector);
-    if (generating !== isGeneratingResponse) {
-      isGeneratingResponse = generating;
-      pending = !generating;
-      if (generating) yieldToChat();
+  function hasStop(node) {
+    return node.matches?.(stopSelector) || node.querySelector?.(stopSelector);
+  }
+
+  // Watch class changes only on the active indicator, never on the whole page.
+  const indicatorObserver = new MutationObserver(observeTurn);
+  function trackStopControl() {
+    indicatorObserver.disconnect();
+    stopControl = document.querySelector(stopSelector);
+    if (stopControl?.classList.contains('generating-indicator')) {
+      indicatorObserver.observe(stopControl, {attributes:true, attributeFilter:['class']});
     }
-    scheduleOnce();
+  }
+
+  // Keep the active control so streaming text never triggers a full DOM scan.
+  function observeTurn(records) {
+    if (stopControl?.isConnected && stopControl.matches(stopSelector)) return;
+    if (!stopControl) {
+      const seen = records.some(r => r.type === 'attributes'
+        ? r.target.matches(stopSelector) ||
+          (r.attributeName === 'aria-label' && r.target.matches('button') && responseLabels.has(r.oldValue?.toLowerCase()))
+        : Array.prototype.some.call(r.addedNodes, hasStop));
+      if (!seen) return;
+    }
+    trackStopControl();
+    clearTimeout(turnTimer);
+    turnTimer = null;
+    if (stopControl) return;
+    pending = true;
+    turnTimer = setTimeout(() => {
+      turnTimer = null;
+      flushPending();
+    }, 250);
   }
 
   function init() {
     mountUI();
+    // The host can remove the bar. Never retain a detached bar in this listener.
+    document.addEventListener('click', () => {
+      document.getElementById('gemini-usage-pill-container')?.classList.remove('dropdown-open');
+    });
     window.addEventListener('resize', adjustPillPosition);
     const tick = () => {
-      if (!document.hidden && usageData && !cancelRead) updateUsageUI();
+      if (!document.hidden && usageData && !reading) updateUsageUI();
     };
     setInterval(tick, 60000);
-    const start = () => {
-      if (isUsagePage()) setTimeout(refreshUsageData, 1000);
-      else checkResponseState();
-    };
-    if (document.readyState === 'complete') start();
-    else window.addEventListener('load', start, {once:true});
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden) yieldToChat();
-      else { tick(); scheduleOnce(); }
+    trackStopControl();
+    chrome.storage.local.get({ usageBarVisible: true }, result => {
+      isPillVisible = result.usageBarVisible;
+      updateVisibilityDOM();
+      flushPending();
     });
-    document.addEventListener('input', () => {
-      if (pending || cancelRead) {
-        yieldToChat();
-        scheduleOnce();
-      }
-    }, true);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) { tick(); flushPending(); }
+    });
 
     let checkTimer = null;
     const bodyObserver = new MutationObserver(records => {
-      if (checkTimer !== null || records.every(r => r.target.closest?.('#gemini-usage-pill-container'))) return;
+      if (records.every(r => r.target.closest?.('#gemini-usage-pill-container'))) return;
+      if (!isUsagePage()) observeTurn(records);
+      if (stopControl || checkTimer !== null ||
+          !records.some(r => r.type === 'childList' || r.attributeName === 'aria-expanded')) return;
       checkTimer = setTimeout(() => {
         checkTimer = null;
         if (!document.getElementById('gemini-usage-pill-container')) mountUI();
         if (isUsagePage()) return;
-        checkResponseState();
-        if (!isGeneratingResponse) {
-          adjustPillPosition();
-        }
+        if (!stopControl) adjustPillPosition();
       }, 250);
     });
     bodyObserver.observe(document.body, {
       childList:true, subtree:true, attributes:true,
-      attributeFilter:['aria-expanded', 'aria-label', 'contenteditable', 'aria-disabled']
+      attributeOldValue:true, attributeFilter:['aria-expanded', 'aria-label', 'fonticon', 'name']
     });
   }
 
