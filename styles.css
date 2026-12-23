@@ -130,7 +130,7 @@ body.dark {
   gap: 6px;
 }
 
-.gt-status-link {
+.gt-reset-time.gt-status-link {
   display: inline-flex;
   align-items: center;
   font-size: 11px;
@@ -232,11 +232,14 @@ body.dark {
   border: none;
   cursor: pointer;
   color: var(--gt-text-secondary);
-  padding: 4px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
   border-radius: 4px;
   display: flex;
   align-items: center;
   justify-content: center;
+  overflow: hidden;
   transition: var(--gt-transition);
 }
 
@@ -246,12 +249,28 @@ body.dark {
 }
 
 .gt-action-btn svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
   fill: currentColor;
-  transition: transform 0.6s ease;
+  transform-origin: center;
 }
 
 .gt-action-btn.spinning svg {
-  animation: gt-spin 1s linear infinite;
+  display: none;
+}
+
+.gt-action-btn.spinning::after {
+  content: "";
+  display: block;
+  width: 12px;
+  height: 12px;
+  box-sizing: border-box;
+  border: 2px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: gt-spin 0.8s linear infinite;
 }
 
 @keyframes gt-spin {
